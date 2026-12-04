@@ -218,3 +218,48 @@ fi
 echo "==> 推理返回结果:"
 echo "$RESPONSE" | "$VENV_DIR/bin/python" -m json.tool
 echo "==> 调试会话完成 ✅"
+
+
+#[0]
+# <string>:1
+#<module>()
+#[1]
+# /Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/spawn.py:122
+#spawn_main()
+#       exitcode = _main(fd, parent_sentinel)
+#[2]
+# /Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/spawn.py:135
+#SpawnProcess._main()
+#       return self._bootstrap(parent_sentinel)
+#[3]
+# /Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/process.py:313
+#SpawnProcess._bootstrap()
+#       self.run()
+#[4]
+# /Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/process.py:108
+#SpawnProcess.run()
+#       self._target(*self._args, **self._kwargs)
+#[5]
+# by_function/llm_infer/vllm-main/vllm/v1/engine/core.py:1794
+#run_engine_core()
+#       engine_core.run_busy_loop()
+#[6]
+# by_function/llm_infer/vllm-main/vllm/v1/fault_tolerance/engine_core_sentinel.py:568
+#EngineCoreProc.run_with_fault_tolerance()
+#       busy_loop_func(self)
+#[7]
+# by_function/llm_infer/vllm-main/vllm/v1/engine/core.py:1868
+#EngineCoreProc.run_busy_loop()
+#       self._process_engine_step()
+#[8]
+# by_function/llm_infer/vllm-main/vllm/v1/engine/core.py:1933
+#EngineCoreProc._process_engine_step()
+#       outputs, model_executed = self.step_fn()
+#[9]
+# by_function/llm_infer/vllm-main/vllm/v1/engine/core.py:723
+#EngineCoreProc.step()
+#       future = self.model_executor.execute_model(scheduler_output, non_block=True)
+#current > [10] >
+# by_function/llm_infer/vllm-main/vllm/v1/executor/multiproc_executor.py:453
+#MultiprocExecutor.execute_model()
+#       RemotePdb(_pdb_host, _pdb_port).set_trace()

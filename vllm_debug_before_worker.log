@@ -124,3 +124,64 @@ INFO:     127.0.0.1:52617 - "GET /health HTTP/1.1" 200 OK
 
 RemotePdb session open at 127.0.0.1:4444, waiting for connection ...
 RemotePdb session open at 127.0.0.1:4444, waiting for connection ...
+RemotePdb accepted connection from ('127.0.0.1', 56849).
+RemotePdb accepted connection from ('127.0.0.1', 56849).
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810] EngineCore encountered a fatal error.
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810] Traceback (most recent call last):
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/core.py", line 1794, in run_engine_core
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     engine_core.run_busy_loop()
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     ~~~~~~~~~~~~~~~~~~~~~~~~~^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/fault_tolerance/engine_core_sentinel.py", line 568, in run_with_fault_tolerance
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     busy_loop_func(self)
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     ~~~~~~~~~~~~~~^^^^^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/core.py", line 1868, in run_busy_loop
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     self._process_engine_step()
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     ~~~~~~~~~~~~~~~~~~~~~~~~~^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/core.py", line 1933, in _process_engine_step
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     outputs, model_executed = self.step_fn()
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]                               ~~~~~~~~~~~~^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/core.py", line 723, in step
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     future = self.model_executor.execute_model(scheduler_output, non_block=True)
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/executor/multiproc_executor.py", line 453, in execute_model
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     RemotePdb(_pdb_host, _pdb_port).set_trace()
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/bdb.py", line 118, in trace_dispatch
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     return self.dispatch_opcode(frame, arg)
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]            ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]   File "/Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/bdb.py", line 223, in dispatch_opcode
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]     if self.quitting: raise BdbQuit
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810]                       ^^^^^^^^^^^^^
+(EngineCore pid=6673) ERROR 12-04 22:42:32 [core.py:1810] bdb.BdbQuit
+(EngineCore pid=6673) INFO 12-04 22:42:32 [multiproc_executor.py:635] [shutdown] Executor: waiting for worker exit count=1
+(Worker pid=6897) INFO 12-04 22:42:32 [multiproc_executor.py:999] Parent process exited, terminating worker queues
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980] AsyncLLM output_handler failed.
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980] Traceback (most recent call last):
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/async_llm.py", line 912, in output_handler
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980]     outputs = await engine_core.get_output_async()
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980]   File "/Users/l/klee_code/by_function/llm_infer/vllm-main/vllm/v1/engine/core_client.py", line 1320, in get_output_async
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980]     raise self._format_exception(outputs) from None
+(APIServer pid=6585) ERROR 12-04 22:42:32 [async_llm.py:980] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
+INFO:     127.0.0.1:52627 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+(APIServer pid=6585) INFO 12-04 22:42:32 [launcher.py:263] [shutdown] API server: shutdown triggered
+(APIServer pid=6585) INFO 12-04 22:42:32 [launcher.py:276] [shutdown] API server: stopping engine client mode=abort timeout=0s
+(APIServer pid=6585) INFO 12-04 22:42:32 [core_client.py:832] [shutdown] MPClient: start timeout=0s
+(APIServer pid=6585) INFO 12-04 22:42:32 [core_client.py:834] [shutdown] MPClient: stopping engine manager
+(APIServer pid=6585) INFO 12-04 22:42:32 [utils.py:741] [shutdown] Process manager: send sigterm to process EngineCore
+(APIServer pid=6585) WARNING 12-04 22:42:32 [utils.py:761] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=6585) WARNING 12-04 22:42:32 [utils.py:766] [shutdown] Process manager: force killing remaining process EngineCore pid 6673
+INFO:     Shutting down
+(APIServer pid=6585) WARNING 12-04 22:42:32 [system_utils.py:259] [shutdown] force killing sub process python3.13 pid 6897
+(APIServer pid=6585) INFO 12-04 22:42:32 [core_client.py:836] [shutdown] MPClient: engine manager stopped
+(APIServer pid=6585) INFO 12-04 22:42:32 [core_client.py:837] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=6585) INFO 12-04 22:42:32 [core_client.py:839] [shutdown] MPClient: complete
+(APIServer pid=6585) INFO 12-04 22:42:32 [launcher.py:285] [shutdown] API server: engine client stopped
+(APIServer pid=6585) INFO 12-04 22:42:32 [launcher.py:288] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=6585) INFO 12-04 22:42:32 [launcher.py:311] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+/Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/resource_tracker.py:479: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown: {'/mp-xrck_wpc'}
+  warnings.warn(
+/Users/l/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/multiprocessing/resource_tracker.py:479: UserWarning: resource_tracker: There appear to be 2 leaked shared_memory objects to clean up at shutdown: {'/psm_fb8da76e', '/psm_7e9cf738'}
+  warnings.warn(
