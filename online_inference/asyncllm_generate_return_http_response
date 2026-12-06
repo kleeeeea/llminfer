@@ -1,0 +1,643 @@
+在engine core流程/Users/l/klee_code/by_function/llm_infer/offline_inference/minimal_engine_core_add_request.py之外
+
+async llm 是怎么完成一个从curl request 到http output （在no stream的情况下）的
+
+---
+
+# **vLLM EngineCore 调用链：最小示例 vs&#x20;**`vllm serve`
+
+我对照了你指定的 `kleeeeea/vllm_fork` 仓库，固定在 commit `58142d63dd7c913ca852af1593d0deb606124a3d`。
+
+先回答最核心的问题：
+
+**是的，你的最小示例和&#x20;**`vllm serve`**&#x20;接收 HTTP request 后，最终会进入同一套 EngineCore → Scheduler → ModelExecutor → ModelRunner → Sampler 计算流程。**
+
+但它们并不是从入口到出口都相同。
+
+- 你的示例直接创建 `EngineCore`，手动提交请求，并手动调用 `step_fn()`。
+- `vllm serve` 使用 HTTP API、异步 `AsyncLLM`、`EngineCoreClient` 和独立的 EngineCore 运行循环来自动处理请求。
+- 两者最大的区别是 **EngineCore 外部的请求处理、进程通信、推理循环驱动和输出处理**，而不是底层 Transformer forward。
+
+## **1. 三种调用路径的整体对比**
+
+这里有一个很重要的区别：
+
+`EngineCore.step()`**&#x20;不等于&#x20;**`LLMEngine.step()`**。**
+
+你给出的 [llm_engine.py L337–L363](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/llm_engine.py?utm_source=chatgpt.com#L337-L363) 主要是从 EngineCore 获取推理结果，再把 token IDs 转换成用户能消费的 `RequestOutput`。
+
+真正执行模型的是 [core.py 的 `EngineCore.step()`](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L710-L737)。
+
+## **2. 你的示例究竟做了什么？**
+
+### **第一步：创建 EngineCore**
+
+```
+vllm_config = EngineArgs(    model="Qwen/Qwen2.5-0.5B-Instruct",    dtype="float32",    max_model_len=128,    enforce_eager=True,).create_engine_config()executor_class = Executor.get_class(vllm_config)engine_core = EngineCore(    vllm_config=vllm_config,    executor_class=executor_class,    collect_stats=False,)
+```
+
+这里并不是只创建一个简单的 Python 容器。
+
+`EngineCore` 初始化时还需要准备模型执行器、KV cache 和 Scheduler 等运行资源。模型执行器负责后续的模型计算，而 Scheduler 负责跟踪所有等待或运行中的请求。
+
+### **第二步：构造 EngineCoreRequest**
+
+```
+engine_core_request = EngineCoreRequest(    request_id="0",    prompt_token_ids=[9707, 11, 847, 829, 374],    sampling_params=sampling_params,    ...)
+```
+
+此时的 `EngineCoreRequest` 是**提交到推理核心的请求描述**。
+
+它包含输入 token、采样参数、请求 ID 等，但还不是 Scheduler 使用的那个可变的 `Request` 对象。
+
+例如，这里还没有为这个请求分配 KV cache block，也没有发生 Transformer forward。
+
+### **第三步：把 EngineCoreRequest 转换成 Scheduler Request**
+
+[core.py L1295](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L1295-L1336)
+
+```
+req, request_wave = (    engine_core.preprocess_add_request(engine_core_request))
+```
+
+最关键的调用是：
+
+```
+frontend_hashes = frontend_block_hashes(    request, self.prefix_hash_config)req = Request.from_engine_core_request(    request,    self.request_block_hasher,    frontend_hashes,)
+```
+
+这一转换给 Scheduler 准备了内部请求状态，包括与 block hashing、请求进度和调度相关的数据。
+
+注意：`preprocess_add_request()` **不会执行一次模型推理，也不会直接把请求放入 Scheduler 的 waiting queue**。
+
+### **第四步：注册请求到 Scheduler**
+
+[core.py L561–L603](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L561-L603)
+
+```
+engine_core.add_request(req, request_wave)
+```
+
+其中真正关键的是：
+
+```
+self.scheduler.add_request(request)
+```
+
+继续进入 [scheduler.py L3203](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/core/sched/scheduler.py?utm_source=chatgpt.com#L3203-L3245)。
+
+对于一个新的普通请求，核心行为是：
+
+```
+self._enqueue_waiting_request(request)self.requests[request.request_id] = request
+```
+
+这里有两种不同的内部状态：
+
+| 数据结构                         | 作用                       |
+| ---------------------------- | ------------------------ |
+| `scheduler.requests`         | 根据 request ID 查找正在管理的请求  |
+| Scheduler waiting queue      | 存放等待调度的请求                |
+| Scheduler running collection | 存放已被调度运行、可能继续 decode 的请求 |
+
+此时 `request_id="0"` 已经进入调度系统，但模型仍然没有执行。
+
+## **3.&#x20;**`EngineCore.step_fn()`**&#x20;如何完成一次推理？**
+
+你的代码：
+
+```
+outputs, model_executed = engine_core.step_fn()engine_core.post_step(model_executed=model_executed)
+```
+
+这里有一个需要特别注意的地方。
+
+在 [core.py L274](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L274-L276)：
+
+```
+self.step_fn = (    self.step    if self.batch_queue is None    else self.step_with_batch_queue)
+```
+
+也就是说，`step_fn()` 是根据配置选择的函数。
+
+在你的普通单模型、无 pipeline parallel 配置下，通常：
+
+```
+engine_core.step_fn == engine_core.step
+```
+
+但如果启用了 batch queue，`step_fn()` 会对应 `step_with_batch_queue()`，因此不能无条件认为二者相等。
+
+### **最核心的 EngineCore.step()**
+
+这是 [core.py L710–L737](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L710-L737) 的简化版本，保留了关键调用顺序：
+
+```
+def step(self):    if not self.scheduler.has_requests():        return {}, False    # 1. 调度：决定这一步算哪些 token    scheduler_output = self.scheduler.schedule(        self._should_throttle_prefills()    )    # 2. 执行模型    future = self.model_executor.execute_model(        scheduler_output,        non_block=True,    )    # 3. 等待模型计算    model_output = self._wait_for_output(future)    # 4. 必要时执行独立的 sampling    if model_output is None:        model_output = self.model_executor.sample_tokens(            self.scheduler.get_grammar_bitmask(scheduler_output)        )    # 5. 用模型结果更新请求状态    engine_core_outputs = self.scheduler.update_from_output(        scheduler_output,        model_output,    )    return (        engine_core_outputs,        scheduler_output.total_num_scheduled_tokens > 0,    )
+```
+
+注意：这是用于阅读的简化代码，实际源码还有 abort 处理、统计信息、grammar mask 和权重版本等逻辑。
+
+### **3.1 Scheduler.schedule()**
+
+[源码：scheduler.py L735](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/core/sched/scheduler.py?utm_source=chatgpt.com#L735)
+
+假设 prompt 有 5 个 token：
+
+```
+prompt_token_ids = [9707, 11, 847, 829, 374]
+```
+
+第一次 step（没有 prefix cache 命中，也没有 chunked prefill 限制）：
+
+```
+Scheduler
+  Request "0"
+    已计算 token:       0
+    需要计算的 token:   5
+
+  schedule()
+    num_scheduled_tokens = {"0": 5}
+    total_num_scheduled_tokens = 5
+    分配 KV cache blocks
+```
+
+此处 `SchedulerOutput` 是一个 batch 调度计划。它不是 Transformer 输出，更不是生成结果。
+
+它告诉 ModelRunner：
+
+- 哪些请求参与本轮推理。
+- 每个请求计算多少个 token。
+- 使用哪些 KV cache blocks。
+- 每个请求当前已经计算了多少 token。
+
+### **3.2 ModelExecutor.execute_model()**
+
+```
+future = self.model_executor.execute_model(    scheduler_output,    non_block=True,)
+```
+
+这里开始执行模型计算。
+
+沿着默认的单 worker 路径，概念上的调用链是：
+
+```
+EngineCore.step()
+  └── model_executor.execute_model(scheduler_output)
+       └── Executor / Worker
+            └── ModelRunner.execute_model(scheduler_output)
+                 ├── prepare input tensors
+                 ├── model.forward(...)
+                 │    ├── Qwen2DecoderLayer
+                 │    │    ├── self_attn
+                 │    │    │    ├── q_proj / k_proj / v_proj
+                 │    │    │    └── attention + KV cache
+                 │    │    └── mlp
+                 │    │         ├── gate_up_proj
+                 │    │         └── down_proj
+                 │    └── final norm
+                 └── sampling 路径
+```
+
+有一个版本细节：**你这个 commit 的 sampling 不一定完全包含在&#x20;**`execute_model()`**&#x20;的返回过程中。**
+
+源码明确存在：
+
+```
+if model_output is None:    model_output = self.model_executor.sample_tokens(grammar_output)
+```
+
+因此，追踪 sampler 时，需要同时检查 `execute_model` 和 `sample_tokens`，不能只在 `execute_model()` 里找。
+
+### **3.3 Scheduler.update_from_output()**
+
+[源码：scheduler.py L2397](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/core/sched/scheduler.py?utm_source=chatgpt.com#L2397)
+
+这一步把计算结果应用到 Scheduler 管理的请求。
+
+例如第一次 prefill 完成，假设采样得到 token `318`：
+
+```
+模型输出
+  sampled_token_ids = [318]
+
+Scheduler 更新
+  Request "0":
+    num_computed_tokens: 0 → 5
+    output_token_ids: [] → [318]
+    status: RUNNING
+```
+
+之后再次调用 `step_fn()`，Scheduler 会发现请求还没有完成，于是安排下一次 decode。
+
+假设没有 speculative decoding，下一轮通常只计算一个新 token；attention 会使用先前保存在 KV cache 中的 K/V。
+
+最后，Scheduler 根据 `max_tokens`、EOS、stop token 等结束条件标记请求完成，并构造 `EngineCoreOutput`。
+
+### **3.4 返回的 outputs 是什么？**
+
+在你的代码里：
+
+```
+outputs, model_executed = engine_core.step_fn()client_outputs = outputs.get(0)
+```
+
+这个返回结构不是最终的 OpenAI HTTP JSON。
+
+它大致是：
+
+```
+{    0: EngineCoreOutputs(        outputs=[            EngineCoreOutput(                request_id="0",                new_token_ids=[318],                finished=False,                finish_reason=None,                ...            )        ],        ...    )}
+```
+
+以上 token ID 是示意，不代表实际采样结果。
+
+这里的 `0` 是 **client index**，不是 `request_id`。你只是因为单客户端场景，才可以直接使用 `outputs.get(0)`。
+
+另外：
+
+```
+model_executed
+```
+
+表示本次 step 是否调度了需要模型执行的 token，而不是请求是否已经完成。
+
+## **4. 你给出的&#x20;**`LLMEngine.step()`**&#x20;做什么？**
+
+现在回到你指定的 [llm_engine.py L337–L363](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/llm_engine.py?utm_source=chatgpt.com#L337-L363)。
+
+核心流程如下：
+
+```
+def step(self):    # 1. 从 EngineCoreClient 获取结果    outputs = self.engine_core.get_output()    # 2. 将 EngineCoreOutput 转换为 RequestOutput    processed_outputs = self.output_processor.process_outputs(        outputs.outputs,        ...    )    # 3. 停止那些因为 stop strings 而需要终止的请求    self.engine_core.abort_requests(        processed_outputs.reqs_to_abort    )    # 4. 更新统计信息并返回 RequestOutput    ...
+```
+
+重点在 `get_output()`。
+
+对于离线、进程内的 `InprocClient`，源码 [core_client.py L427–L444](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core_client.py?utm_source=chatgpt.com#L427-L444)：
+
+```
+def get_output(self):    outputs, model_executed = self.engine_core.step_fn()    self.engine_core.post_step(        model_executed=model_executed    )    self.last_step_model_executed = model_executed    return outputs and outputs.get(0) or EngineCoreOutputs()
+```
+
+所以完整调用关系就是：
+
+```
+LLMEngine.step()
+  │
+  ├── InprocClient.get_output()
+  │     │
+  │     ├── EngineCore.step_fn()
+  │     │      ├── Scheduler.schedule()
+  │     │      ├── ModelExecutor.execute_model()
+  │     │      ├── ModelExecutor.sample_tokens() [条件执行]
+  │     │      └── Scheduler.update_from_output()
+  │     │
+  │     └── EngineCore.post_step()
+  │
+  ├── OutputProcessor.process_outputs()
+  │     ├── 查找 RequestState
+  │     ├── 更新 token 序列
+  │     ├── detokenize
+  │     ├── 检查 stop strings
+  │     └── 构造 RequestOutput
+  │
+  └── return RequestOutput
+```
+
+这解释了为什么你的最小示例不需要 `LLMEngine.step()`：
+
+**你已经手动调用了&#x20;**`InprocClient.get_output()`**&#x20;内部最重要的两个函数。**
+
+但因此你也绕过了 `OutputProcessor`。
+
+你的示例用：
+
+```
+generated_token_ids.extend(out.new_token_ids)
+```
+
+手工收集 token，然后最后：
+
+```
+tokenizer.decode(generated_token_ids)
+```
+
+来完成 detokenization。
+
+而正常的 vLLM 会用 `OutputProcessor` 维护请求状态、处理文本 stop 条件和输出结构等。
+
+## **5.&#x20;**`vllm serve`**&#x20;收到一个 HTTP request 后的真实调用链**
+
+假设启动服务：
+
+```
+vllm serve Qwen/Qwen2.5-0.5B-Instruct \
+    --dtype float32 \
+    --max-model-len 128 \
+    --enforce-eager
+```
+
+然后发送：
+
+```
+curl http://127.0.0.1:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "prompt": "Hello, my name is",
+    "max_tokens": 16,
+    "temperature": 0.8,
+    "top_p": 0.95
+  }'
+```
+
+这次与最小示例最大的区别是：**推理不再由 HTTP 请求处理函数直接调用&#x20;**`EngineCore.step_fn()`**。**
+
+### **5.1 第一条调用链：HTTP → AsyncLLM**
+
+我在该 commit 找到了实际的 API 入口。
+
+```
+HTTP POST /v1/completions
+  │
+  ▼
+completion/api_router.py
+  create_completion()
+  │
+  ▼
+completion/serving.py
+  create_completion()
+  │
+  ├── 验证请求
+  ├── 准备 SamplingParams
+  ├── Renderer 处理和 tokenize 输入
+  │
+  ▼
+self.engine_client.generate(...)
+  │
+  ▼
+AsyncLLM.generate()
+  │
+  ▼
+AsyncLLM.add_request()
+  │
+  ├── InputProcessor.process_inputs()
+  │       └── 构造 EngineCoreRequest
+  │
+  ├── OutputProcessor.add_request()
+  │       └── 创建 RequestState 和输出队列
+  │
+  ▼
+AsyncMPClient.add_request_async()
+  │
+  └── 序列化请求并通过进程通信发送
+```
+
+对应源码：
+
+- [completion/api_router.py](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/entrypoints/openai/completion/api_router.py?utm_source=chatgpt.com#L52)
+- [completion/serving.py L289](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/entrypoints/openai/completion/serving.py?utm_source=chatgpt.com#L289)
+- [async_llm.py L758](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/async_llm.py?utm_source=chatgpt.com#L758)
+- [async_llm.py L599–L616](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/async_llm.py?utm_source=chatgpt.com#L599-L616)
+
+其中 `AsyncLLM._add_request()` 有如下逻辑：
+
+```
+self.output_processor.add_request(    request,    prompt,    parent_req,    index,    queue,)await self.engine_core.add_request_async(request)
+```
+
+这里实际上做了两次注册，但注册的是不同东西：
+
+| 调用                                     | 注册内容                        |
+| -------------------------------------- | --------------------------- |
+| `OutputProcessor.add_request()`        | 前端 `RequestState`，用于接收和处理输出 |
+| `EngineCoreClient.add_request_async()` | 将请求发送给后端 EngineCore         |
+| `Scheduler.add_request()`              | 后端接收后，将 `Request` 加入调度队列    |
+
+这是理解整个架构的关键。
+
+### **5.2 第二条调用链：EngineCore 子进程**
+
+请求跨过进程通信后，进入 EngineCore 的输入处理路径。
+
+在 [core.py L2305–L2340](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L2305-L2340)，可以看到接收和反序列化：
+
+```
+type_frame, *data_frames = input_socket.recv_multipart(    copy=False)request_type = EngineCoreRequestType(    bytes(type_frame.buffer))if request_type == EngineCoreRequestType.ADD:    req = add_request_decoder.decode(data_frames)    request = self.preprocess_add_request(req)
+```
+
+接下来的关键调用链：
+
+```
+EngineCoreProc
+  │
+  ├── 接收 ADD 消息
+  │
+  ├── preprocess_add_request()
+  │      └── Request.from_engine_core_request()
+  │
+  ├── input_queue
+  │
+  ▼
+EngineCoreProc.run_busy_loop()
+  │
+  ├── _process_input_queue()
+  │      └── _handle_client_request(ADD, ...)
+  │           └── EngineCore.add_request()
+  │                └── Scheduler.add_request()
+  │
+  └── _process_engine_step()
+         └── EngineCore.step_fn()
+              ├── Scheduler.schedule()
+              ├── ModelExecutor.execute_model()
+              ├── sample_tokens() [按路径执行]
+              └── Scheduler.update_from_output()
+```
+
+这里最值得仔细看的是 [core.py L1860](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L1860-L1868)：
+
+```
+def run_busy_loop(self):    while self._handle_shutdown():        # 处理输入请求        self._process_input_queue()        # 执行一次 EngineCore 推理        self._process_engine_step()
+```
+
+而 `_process_engine_step()` 在 [core.py L1929–L1946](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/core.py?utm_source=chatgpt.com#L1929-L1946)：
+
+```
+outputs, model_executed = self.step_fn()for output in outputs.items() if outputs else ():    self.output_queue.put_nowait(output)self.post_step(model_executed)
+```
+
+**这就是和你最小示例完全对齐的位置。**
+
+你的程序：
+
+```
+while True:    outputs, model_executed = engine_core.step_fn()    engine_core.post_step(model_executed)
+```
+
+服务端：
+
+```
+while self._handle_shutdown():    self._process_input_queue()    self._process_engine_step()
+```
+
+服务端多了持续接收新请求、接收 abort、处理通信和输出队列的逻辑。
+
+而且，服务端不是一个 HTTP request 启动一个单独的 EngineCore loop。它通常使用一个持续运行的 loop，统一处理多个请求，因此可以进行 continuous batching。
+
+### **5.3 第三条调用链：EngineCoreOutput → HTTP Response**
+
+模型执行完成后，会经过另一条独立的异步输出链：
+
+```
+EngineCore
+  │
+  └── output_queue
+        │
+        ▼
+AsyncMPClient.get_output_async()
+        │
+        ▼
+AsyncLLM.output_handler()
+        │
+        ▼
+OutputProcessor.process_outputs()
+        │
+        ├── RequestState
+        ├── detokenization
+        ├── stop string processing
+        └── RequestOutput
+              │
+              ▼
+        RequestOutputCollector
+              │
+              ▼
+        AsyncLLM.generate()
+              │
+              ▼
+        Completion serving layer
+              │
+              └── HTTP JSON / SSE stream
+```
+
+[async_llm.py L908](https://github.com/kleeeeea/vllm_fork/blob/58142d63dd7c913ca852af1593d0deb606124a3d/vllm/v1/engine/async_llm.py?utm_source=chatgpt.com#L908) 的 `output_handler()`：
+
+```
+async def output_handler():    while True:        outputs = await engine_core.get_output_async()        ...
+```
+
+它持续收集后端结果，交给 `OutputProcessor`，然后放入对应请求的输出队列。
+
+注意这个异步架构：
+
+- HTTP handler 等待 `RequestOutput`。
+- EngineCore 独立执行 Scheduler 和模型。
+- Output handler 独立接收和分发结果。
+
+因此，没有单个 Python stack trace 能够跨越这些独立进程和异步任务，形成从 HTTP 一直到模型 forward 的连续调用栈。应当将其理解为几条通过队列和消息连接的调用链。
+
+## **6. 三种方式的关键异同**
+
+| 维度                    | 你的最小示例             | 离线 `LLM.generate()`（Inproc） | `vllm serve`         |
+| --------------------- | ------------------ | --------------------------- | -------------------- |
+| 输入                    | 手动 token IDs       | prompt / engine input       | HTTP JSON            |
+| EngineCoreRequest     | 手动构造               | InputProcessor 创建           | AsyncLLM 输入处理创建      |
+| EngineCoreClient      | 绕过                 | InprocClient                | AsyncMPClient        |
+| EngineCore            | 直接持有               | 进程内持有                       | 通常独立进程               |
+| 请求注册                  | 直接 `add_request()` | InprocClient 转发             | 进程消息转发               |
+| Scheduler             | 相同                 | 相同                          | 相同                   |
+| ModelRunner / Sampler | 相同配置下共用实现          | 相同配置下共用实现                   | 相同配置下共用实现            |
+| 推理循环                  | 自己写 `while`        | `LLMEngine.step()` 驱动       | `run_busy_loop()` 驱动 |
+| OutputProcessor       | 绕过                 | 使用                          | 使用                   |
+| Detokenization        | 最后手动 decode        | 自动                          | 自动                   |
+| 流式返回                  | 自己实现               | 同步消费                        | AsyncGenerator / SSE |
+| 多请求 batching          | 可自行提交多请求           | 自动                          | 自动且可动态接收请求           |
+
+这里的“相同”是说底层共用相应的实现；实际的 executor、attention backend、sampling 执行方式仍可能受配置影响。
+
+## **7. 用一个具体的双请求例子看为什么 serve 不一样**
+
+假设用户 A 在 20:00:00.000 发来：
+
+```
+A: "Hello, my name is"
+```
+
+用户 B 在 20:00:00.020 发来：
+
+```
+B: "What is AI?"
+```
+
+`vllm serve` 可以在同一个 Scheduler 中管理这两个请求。
+
+示意调度时间线（非实测时间）
+
+| Step | Request A | Request B |
+| ---- | --------- | --------- |
+| 1    | Prefill 5 | 尚未到达      |
+| 2    | Decode 1  | Prefill 4 |
+| 3    | Decode 1  | Decode 1  |
+| 4    | Decode 1  | Decode 1  |
+
+每一步的实际 token 数和请求组合由 Scheduler、缓存命中和配置决定。
+
+这就是 continuous batching。
+
+你的最小示例如果只创建了一个请求，那么 Scheduler 每次只能调度 A。
+
+但如果你先后调用：
+
+```
+engine_core.add_request(req_a, wave_a)engine_core.add_request(req_b, wave_b)
+```
+
+然后再执行 `step_fn()`，两者就可以进入相同的 Scheduler，享受与服务端同类的 batching 机制。
+
+所以 **continuous batching 是 EngineCore/Scheduler 的能力，并不是 HTTP 服务独有的能力**。
+
+## **8. 我建议你设置的 PDB 断点**
+
+如果目的是继续追踪从 HTTP 到 Qwen2 forward 的整条链，建议分两段调试。
+
+第一段调试你现在的最小示例，先观察 Request 如何变成 SchedulerOutput：
+
+```
+# 在 pdb 中b vllm/v1/engine/core.py:561b vllm/v1/core/sched/scheduler.py:3203b vllm/v1/core/sched/scheduler.py:735b vllm/v1/engine/core.py:710b vllm/v1/core/sched/scheduler.py:2397
+```
+
+第二段运行 `vllm serve`，在 EngineCore 子进程中观察输入分发和执行循环：
+
+```
+b vllm/v1/engine/core.py:1295b vllm/v1/engine/core.py:1860b vllm/v1/engine/core.py:2036b vllm/v1/engine/core.py:710
+```
+
+普通 PDB 不会自动跨进程跟随 `AsyncMPClient` 发送的请求。因此你之前使用的 `sitecustomize.py + RemotePdb` 方案更适合服务端调试。不要让多个进程同时争用同一个 RemotePdb 端口。
+
+为了确认 `step_fn` 实际绑定的是哪条执行路径，最小示例里可以直接打印：
+
+```
+print("step_fn:", engine_core.step_fn.__qualname__)print("batch_queue:", engine_core.batch_queue)print("scheduler:", type(engine_core.scheduler))print("executor:", type(engine_core.model_executor))
+```
+
+这些比猜测当前启用了哪种执行模式更可靠。
+
+## **最后总结**
+
+你的最小示例实际上是把 `vllm serve` 的核心计算部分单独抽出来运行：
+
+```
+EngineCoreRequest
+  → Request
+  → Scheduler
+  → SchedulerOutput
+  → ModelExecutor
+  → ModelRunner / Sampler
+  → ModelRunnerOutput
+  → Scheduler.update_from_output()
+  → EngineCoreOutput
+```
+
+而 `vllm serve` 在此基础上增加了完整的 HTTP 入口、异步请求生命周期、进程通信、输出分发和流式响应机制。
+
+**如果你的目标是彻底理解 vLLM 的 prefill、decode、KV cache 和 sampling，继续使用这个直接调用 EngineCore 的最小示例是很合适的。** 等你掌握了 `step_fn()` 里面的计算链，再调试 `serve` 的前后端通信，就能把两部分清晰地连接起来。
